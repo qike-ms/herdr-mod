@@ -1,0 +1,29 @@
+herdr-mod
+Copyright 2026 qike-ms and contributors.
+
+system-status is adapted from Herdr System Stats
+(https://github.com/zrmnelson/herdr-system-stats, commit 81d5b9a),
+Copyright 2026 zrmnelson and contributors, Apache-2.0. Changes: macOS
+samplers (iostat, vm_stat, ioreg, df), disk usage, following the shown
+space's machine, an installer, and tests for these.
+
+The notices below are carried over from that project; paths are relative to
+system-status/.
+
+The footer in mods/system-status/main.js is modified from Herdr app v0.1.15:
+https://github.com/herdrdev/herdr-app/blob/v0.1.15/defaults/mods/workspace-status/main.js
+Herdr app is licensed under the Apache License, Version 2.0 (see LICENSE).
+Modifications add local system metrics, polling, compact labels and bundled assets.
+
+mods/system-status/{monitor,server,branch}.svg are copied without modification
+from Herdr app v0.1.15 defaults/mods/workspace-chrome/.
+Herdr identifies shipped-mod glyphs as Lucide (ISC), including Feather-derived
+icons (MIT). Full applicable notices are in licenses/LICENSE-Lucide.txt.
+Source attribution:
+https://github.com/herdrdev/herdr-app/blob/v0.1.15/defaults/icons/LICENSES.md
+
+The four metric SVGs (cpu, gpu, vram, ram) are original artwork for that mod,
+and disk.svg is original artwork for this repository; all are supplied under
+Apache-2.0, as are the new code and documentation.
+
+This is a community mod, not an official Herdr product or endorsement.
