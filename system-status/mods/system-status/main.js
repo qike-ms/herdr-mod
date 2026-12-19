@@ -56,11 +56,10 @@ export default class WorkspaceStatus extends View {
     const on = machine ?? undefined;
     const run = (/** @type {string} */ cmd, /** @type {string[]} */ args) =>
       exec(cmd, args, {timeout: machine ? 3000 : 1500, on}).then(r => r.code === 0 ? r.stdout : null, () => null);
-    // Detect a remote machine's OS once; this computer's comes from the window.
+    // Detect each machine's OS once; window() can be null at startup.
     this.os ??= {};
     const key = machine ?? "";
-    this.os[key] ??= machine ? (await run("uname", ["-s"]))?.trim().toLowerCase() || null
-      : window()?.platform === "macos" ? "darwin" : "linux";
+    this.os[key] ??= (await run("uname", ["-s"]))?.trim().toLowerCase();
     if (this.os[key] === "darwin") {
       // macOS has no /proc: built-in iostat, vm_stat and ioreg (Apple GPU, unified memory).
       this.memsize ??= {};
@@ -76,7 +75,7 @@ export default class WorkspaceStatus extends View {
         gpu: gpu ? macGpuSample(gpu, total) : null, disk};
     }
     if (this.os[key] !== "linux") {
-      if (machine) delete this.os[key]; // Unreachable or unsupported: retry detection next round.
+      delete this.os[key]; // Unreachable or unsupported: retry detection next round.
       return {memory: null, gpu: null};
     }
     // Linux: /proc and nvidia-smi from PATH. No network or shell commands.

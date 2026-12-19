@@ -31,8 +31,8 @@ the full shortcut below 1000px (just `commands`).
 - Follows the shown space's `machine` (null = this computer). On a switch,
   the old machine's readings hide (`—`) until the new machine's first
   sample; Linux CPU needs two samples (about 2s).
-- A remote machine's OS is detected once with `uname -s`; a failure retries
-  next round.
+- Each machine's OS (local or remote) is detected once with `uname -s`;
+  a failure retries next round.
 - Hover a metric: machine name, what it measures, totals, units, cadence.
 - Click the Commands hint: `app.palette`. The hint shows the person's real
   palette binding (`⌘⇧P` on macOS, `Ctrl+Shift+P` elsewhere).

@@ -10,7 +10,8 @@ const texts = [];
 const assets = [];
 const tasks = [];
 let failGpu = false;
-let platform = "linux";
+let appWindow = {platform: "linux"};
+let localUname = "Linux\n";
 let activeMachine = null;
 const reads = [];
 let sample = 0;
@@ -34,7 +35,8 @@ const herdr = {
   exec: async (command, args, options) => {
     calls.push({command, args, options});
     if (failGpu) throw new Error("NVIDIA driver unavailable");
-    if (command === "uname") return {code: 0, stdout: options.on === "mac-host" ? "Darwin\n" : "Linux\n", stderr: ""};
+    const uname = options.on ? (options.on === "mac-host" ? "Darwin\n" : "Linux\n") : localUname;
+    if (command === "uname") return {code: 0, stdout: uname, stderr: ""};
     if (command === "df" || command === "/bin/df") return {code: 0, stdout: "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1000 250 750 25% " + args[1] + "\n", stderr: ""};
     const mac = {
       "/usr/sbin/sysctl": "8000000000\n",
@@ -42,12 +44,12 @@ const herdr = {
       "/usr/bin/vm_stat": "(page size of 16384 bytes)\nPages wired down: 100000.\nPages purgeable: 0.\nAnonymous pages: 200000.\nPages occupied by compressor: 12500.\n",
       "/usr/sbin/ioreg": '"Device Utilization %"=12,"In use system memory"=1000000000',
     };
-    return {code: 0, stdout: platform === "macos" || options.on === "mac-host" ? mac[command] : "24, 2048, 8192\n", stderr: ""};
+    return {code: 0, stdout: uname === "Darwin\n" ? mac[command] : "24, 2048, 8192\n", stderr: ""};
   },
   spaces: () => [{active: true, machine: activeMachine, branch: "main"}],
   agents: () => [{status: "blocked"}, {status: "idle"}],
   theme: () => Object.fromEntries(["chrome", "border", "muted", "dim", "blocked", "foreground"].map(key => [key, "#888888"])),
-  window: () => ({platform}),
+  window: () => appWindow,
   keys: () => [{section: "global", action: "app.palette", keys: "ctrl-shift-p"}],
   run() {},
 };
@@ -66,11 +68,10 @@ await main.evaluate();
 const view = new main.namespace.default();
 view.init({}, cx);
 view.refresh(cx); // An in-flight sample must not overlap.
-assert.equal(calls.length, 2);
+assert.deepEqual(calls.map(c => c.command), ["uname"]);
 await Promise.all(tasks.splice(0));
-assert.deepEqual(calls.map(c => c.command), ["nvidia-smi", "df"], "Resolve Linux commands from PATH, not distro-specific absolute paths");
-assert.equal(calls[0].options.timeout, 1500);
-assert.equal(calls[0].options.on, undefined, "Sampling must stay local in remote spaces");
+assert.deepEqual(calls.map(c => c.command), ["uname", "nvidia-smi", "df"], "Resolve Linux commands from PATH, not distro-specific absolute paths");
+assert.ok(calls.every(c => c.options.on === undefined && c.options.timeout === 1500));
 assert.equal(view.cpu, null);
 assert.equal(view.memory.used, 5120000000);
 assert.equal(view.gpu.used, 2147483648);
@@ -107,14 +108,24 @@ assert.equal(view.refreshing, false);
 assert.equal(notifications, 3);
 assert.equal(fileURLToPath(root).endsWith("/"), true);
 
-// macOS: no /proc reads; built-in tools by absolute path, local only, RAM total cached.
-platform = "macos";
+// macOS startup: window() can be null. Missing uname output must not select Linux.
+appWindow = null;
+localUname = "";
 failGpu = false;
-calls.length = 0;
+calls.length = 0; reads.length = 0;
 const mac = new main.namespace.default();
 mac.init({}, cx);
 await Promise.all(tasks.splice(0));
-assert.deepEqual(calls.map(c => c.command).sort(), ["/bin/df", "/usr/bin/vm_stat", "/usr/sbin/ioreg", "/usr/sbin/iostat", "/usr/sbin/sysctl"]);
+assert.deepEqual(calls.map(c => c.command), ["uname"]);
+assert.deepEqual([...calls[0].args], ["-s"]);
+assert.equal(mac.disk, null);
+
+localUname = "Darwin\n";
+calls.length = 0;
+timer(cx);
+await Promise.all(tasks.splice(0));
+assert.deepEqual(calls.map(c => c.command).sort(), ["/bin/df", "/usr/bin/vm_stat", "/usr/sbin/ioreg", "/usr/sbin/iostat", "/usr/sbin/sysctl", "uname"]);
+assert.equal(reads.length, 0, "No /proc reads on headless macOS");
 assert.ok(calls.every(c => c.options.on === undefined && c.options.timeout === 1500));
 assert.equal(mac.cpu, 60);
 assert.equal(mac.disk.mount, "/System/Volumes/Data", "macOS user data volume, not the sealed system snapshot");
@@ -123,14 +134,15 @@ assert.equal(JSON.stringify(mac.gpu), JSON.stringify({load: 12, used: 1e9, total
 calls.length = 0;
 timer(cx);
 await Promise.all(tasks.splice(0));
+assert.ok(!calls.some(c => c.command === "uname"), "Cache the local OS");
 assert.ok(!calls.some(c => c.command === "/usr/sbin/sysctl"), "Cache hw.memsize after the first sample");
+appWindow = {platform: "macos"};
 texts.length = 0;
 mac.render();
 for (const value of ["60%", "12%", "1.0 GB", "5.1 GB", "⌃⇧P  commands"]) assert.ok(texts.includes(value), value);
 console.log("ok: macOS samplers, absolute tool paths, cached RAM total and render");
 
 // Remote spaces: sample the shown space's machine, detecting its OS over that machine.
-platform = "macos";
 activeMachine = "linux-host";
 calls.length = 0; reads.length = 0;
 const remote = new main.namespace.default();
