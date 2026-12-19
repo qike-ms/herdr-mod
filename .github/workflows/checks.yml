@@ -16,3 +16,6 @@ jobs:
           node-version: '24'
       - run: node system-status/tests/system-status-logic.test.mjs
       - run: node --experimental-vm-modules system-status/tests/system-status-runtime.test.mjs
+      - run: node system-status/tests/collector.test.mjs
+      - run: bash -n system-status/install-collector.sh
+      - run: bash system-status/tests/install-collector.test.sh

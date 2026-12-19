@@ -20,6 +20,13 @@ herdr-mod/system-status/install.sh --switch   # needs jq and rsync
 
 `ctrl-shift-l` switches back to your previous layout.
 
+### Optional collector (Node.js 18+)
+
+Run `herdr-mod/system-status/install-collector.sh [--check]` separately on each
+local or SSH host where you want background sampling every 2 seconds. The
+footer collects directly if the sample is missing, malformed or over 10 seconds
+old. See [sample commands](system-status/SAMPLE_COMMANDS.md).
+
 ## License
 
 Apache-2.0. `system-status` is adapted from
