@@ -52,7 +52,7 @@ case $os in
 # $marker
 [Unit]
 Description=Herdr system-status collector
-StartLimitIntervalSec=infinity
+StartLimitIntervalSec=5min
 StartLimitBurst=5
 StartLimitAction=none
 

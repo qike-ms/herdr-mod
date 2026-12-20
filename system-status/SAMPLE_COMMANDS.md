@@ -20,7 +20,7 @@ Only `collector.mjs` and `mods/system-status/logic.mjs` are copied under `~/.loc
 
 The collector retries failed writes before exiting. If the sample is missing, invalid or more than 10 seconds old, the footer collects directly.
 
-On Linux, systemd retries only on failure, after 10 seconds. The limit is **five starts total**, including the initial start and manual starts, with no time-based reset. Reaching the limit stops retries without triggering any other action. After fixing the cause, clear the limit and start the unit manually:
+On Linux, systemd retries only on failure, after 10 seconds. The limit is **five starts per five-minute interval**, including the initial start and manual starts. If systemd blocks a retry, it does not automatically retry when the interval expires. After fixing the cause, clear the limit and start the unit manually:
 
 ```sh
 systemctl --user reset-failed herdr-system-status.service &&

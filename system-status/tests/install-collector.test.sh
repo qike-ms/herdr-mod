@@ -96,7 +96,7 @@ for fixture in Linux Darwin; do
     service=$HOME/.config/systemd/user/herdr-system-status.service
     grep -q 'Linger is off' "$root/result"
     unit=$(sed -n '/^\[Unit\]$/,/^\[/p' "$service")
-    grep -Fxq 'StartLimitIntervalSec=infinity' <<<"$unit"
+    grep -Fxq 'StartLimitIntervalSec=5min' <<<"$unit"
     grep -Fxq 'StartLimitBurst=5' <<<"$unit"
     grep -Fxq 'StartLimitAction=none' <<<"$unit"
     settings=$(sed -n '/^\[Service\]$/,/^\[/p' "$service")
