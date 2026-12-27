@@ -1,0 +1,1168 @@
+#!/usr/bin/env python3
+"""Herdr OpenCode session launcher.
+
+Runs ordinary interactive ``opencode`` as a direct child on the same TTY,
+keeps its own authenticated OSC 7577 resume record and Herdr labels up to
+date, and accepts route events from the TUI hook over a private Unix socket.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import queue
+import re
+import selectors
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Callable, NamedTuple
+
+SESSION_RE = re.compile(r"ses_[A-Za-z0-9_-]{1,128}")
+RESUME_FLAG = "--resume-session"
+AGENT_NAME = "opencode"
+AGENT_LABEL = "herdr-resume.agent"
+SESSION_LABEL = "herdr-resume.session"
+TOKEN_ENV = "OSC7577_TOKEN"
+SOCKET_ENV = "HERDR_OPENCODE_SOCKET"
+OSC_OPEN = b"\x1b]7577;"
+OSC_ST = b"\x1b\\"
+
+MAX_SOCKET_PATH_BYTES = 107
+MAX_EVENT_LINE = 512
+MAX_READ_CHUNK = 1024
+MAX_AGENT_LENGTH = 128
+MAX_VALIDATION_STDOUT = 64 * 1024
+MAX_VALIDATION_STDERR = 16 * 1024
+MAX_LABEL_OUTPUT = 4 * 1024
+RECOVERY_GRACE_SECONDS = 12.0
+RECOVERY_ATTEMPT_TIMEOUT = 8.0
+RECOVERY_RETRY_DELAY = 0.25
+ROUTE_GRACE_SECONDS = 8.0
+ROUTE_ATTEMPT_TIMEOUT = 4.0
+ROUTE_RETRY_DELAY = 0.25
+LABEL_TIMEOUT = 2.0
+SELECT_TIMEOUT = 0.02
+HOST_SIGNAL_GRACE = 1.0
+
+
+class UsageError(Exception):
+    pass
+
+
+class BoundedResult(NamedTuple):
+    status: str
+    returncode: int | None
+    stdout: bytes
+    stderr: bytes
+
+
+class SessionInfo(NamedTuple):
+    id: str
+    agent: str
+
+
+class ActiveConnection:
+    def __init__(self, sock: socket.socket, pid: int, uid: int, generation: int):
+        self.sock = sock
+        self.pid = pid
+        self.uid = uid
+        self.generation = generation
+        self.buffer = bytearray()
+
+
+class RouteJob:
+    __slots__ = ('session_id', 'cancel')
+
+    def __init__(self, session_id: str):
+        self.session_id = session_id
+        self.cancel = threading.Event()
+
+
+def is_session_id(value: object) -> bool:
+    return isinstance(value, str) and SESSION_RE.fullmatch(value) is not None
+
+
+def parse_args(argv: list[str]) -> str | None:
+    if not argv:
+        return None
+    if len(argv) == 2 and argv[0] == RESUME_FLAG and is_session_id(argv[1]):
+        return argv[1]
+    raise UsageError
+
+
+def sanitize_environment(raw: dict[str, str]) -> tuple[str | None, dict[str, str]]:
+    token = None
+    env: dict[str, str] = {}
+    token_key = TOKEN_ENV.lower()
+    socket_key = SOCKET_ENV.lower()
+    for key, value in raw.items():
+        if key == TOKEN_ENV and value:
+            token = value
+            break
+    for key, value in raw.items():
+        folded = key.lower()
+        if folded == token_key:
+            if token is None and value:
+                token = value
+            continue
+        if folded == socket_key:
+            continue
+        env[key] = value
+    return token, env
+
+
+def _safe_herdr_text(text: str) -> bool:
+    if not isinstance(text, str) or any(
+        ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in text
+    ):
+        return False
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _safe_osc_text(text: str) -> bool:
+    return _safe_herdr_text(text)
+
+
+def _b64(text: str) -> str | None:
+    if not _safe_osc_text(text):
+        return None
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+def _osc_frame(body: bytes, token: str) -> bytes | None:
+    try:
+        token_bytes = token.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    mac = hashlib.sha256(body + b":" + token_bytes).hexdigest().encode("ascii")
+    return OSC_OPEN + body + b":mac=" + mac + OSC_ST
+
+
+def osc_set_frame(
+    token: str, launcher_path: str, cwd: str | None, session_id: str, pid: int, timestamp: int
+) -> bytes | None:
+    if (
+        not is_session_id(session_id)
+        or not isinstance(launcher_path, str)
+        or not os.path.isabs(launcher_path)
+    ):
+        return None
+    encoded = [_b64(part) for part in (launcher_path, RESUME_FLAG, session_id)]
+    if any(part is None for part in encoded):
+        return None
+    parts = [f"pid={pid}", f"time={timestamp}", "argv=" + ",".join(encoded)]
+    if cwd is not None:
+        if not os.path.isabs(cwd):
+            return None
+        encoded_cwd = _b64(cwd)
+        if encoded_cwd is None:
+            return None
+        parts.append("cwd=" + encoded_cwd)
+    body = ":".join(parts).encode("utf-8")
+    return _osc_frame(body, token)
+
+
+def osc_clear_frame(token: str, pid: int, timestamp: int) -> bytes | None:
+    body = f"pid={pid}:time={timestamp}:clear=1".encode("utf-8")
+    return _osc_frame(body, token)
+
+
+def parse_event_line(line: bytes) -> tuple[str, str | None] | None:
+    if not line or len(line) > MAX_EVENT_LINE:
+        return None
+    try:
+        text = line.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if not text.strip():
+        return None
+
+    def no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        obj: dict[str, object] = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate key")
+            obj[key] = value
+        return obj
+
+    try:
+        event = json.loads(text, object_pairs_hook=no_duplicates)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(event, dict):
+        return None
+    kind = event.get("type")
+    if kind == "home":
+        if set(event) != {"type"}:
+            return None
+        return ("home", None)
+    if kind == "session":
+        if set(event) != {"type", "id"}:
+            return None
+        session_id = event.get("id")
+        if not is_session_id(session_id):
+            return None
+        return ("session", session_id)
+    return None
+
+
+def run_bounded(
+    argv: list[str],
+    env: dict[str, str],
+    timeout: float,
+    max_stdout: int,
+    max_stderr: int,
+    abort: Callable[[], bool] | None = None,
+) -> BoundedResult:
+    """Run a helper with bounded time and output; never forwards its output."""
+    _token, clean_env = sanitize_environment(env)
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=clean_env,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except (OSError, ValueError):
+        return BoundedResult("spawn_error", None, b"", b"")
+
+    selector = selectors.DefaultSelector()
+    streams: dict[int, tuple[object, int, bytearray]] = {}
+    status: str | None = None
+    returncode: int | None = None
+    try:
+        assert proc.stdout is not None and proc.stderr is not None
+        for stream, cap in ((proc.stdout, max_stdout), (proc.stderr, max_stderr)):
+            fd = stream.fileno()
+            os.set_blocking(fd, False)
+            selector.register(fd, selectors.EVENT_READ)
+            streams[fd] = (stream, cap, bytearray())
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        while status is None:
+            if abort is not None and abort():
+                status = "aborted"
+                break
+            returncode = proc.poll()
+            if returncode is not None:
+                for fd, (_stream, cap, buffer) in list(streams.items()):
+                    while True:
+                        try:
+                            chunk = os.read(fd, 65536)
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        if len(buffer) + len(chunk) > cap:
+                            status = "output_limit"
+                            break
+                        buffer.extend(chunk)
+                    if status is not None:
+                        break
+                if status is None:
+                    status = "exited"
+                break
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                status = "timeout"
+                break
+            for key, _mask in selector.select(min(0.1, remaining)):
+                fd = key.fd
+                _stream, cap, buffer = streams[fd]
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    try:
+                        selector.unregister(fd)
+                    except Exception:
+                        pass
+                    continue
+                if not chunk:
+                    try:
+                        selector.unregister(fd)
+                    except Exception:
+                        pass
+                    continue
+                if len(buffer) + len(chunk) > cap:
+                    status = "output_limit"
+                    break
+                buffer.extend(chunk)
+    finally:
+        if status != "exited" and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=1.0)
+        except (subprocess.TimeoutExpired, OSError):
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if returncode is None:
+            returncode = proc.poll()
+        for fd, (stream, _cap, _buffer) in list(streams.items()):
+            try:
+                selector.unregister(fd)
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+        selector.close()
+        if not streams:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+
+    stdout = b"".join(bytes(entry[2]) for entry in streams.values() if entry[0] is proc.stdout)
+    stderr = b"".join(bytes(entry[2]) for entry in streams.values() if entry[0] is proc.stderr)
+    return BoundedResult(status or "error", returncode, stdout, stderr)
+
+
+def _parse_session_response(stdout: bytes, session_id: str) -> SessionInfo | None:
+    try:
+        data = json.loads(stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    payload = data.get("data")
+    if not isinstance(payload, dict):
+        return None
+    found = payload.get("id")
+    if not isinstance(found, str) or found != session_id:
+        return None
+    agent = payload.get("agent")
+    if not (
+        isinstance(agent, str)
+        and 0 < len(agent) <= MAX_AGENT_LENGTH
+        and _safe_herdr_text(agent)
+    ):
+        agent = AGENT_NAME
+    return SessionInfo(session_id, agent)
+
+
+def _looks_not_found(result: BoundedResult) -> bool:
+    if result.stdout:
+        try:
+            data = json.loads(result.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+            data = None
+        if isinstance(data, dict) and data.get("_tag") == "SessionNotFoundError":
+            return True
+    for blob in (result.stdout, result.stderr):
+        if blob and b"SessionNotFoundError" in blob:
+            return True
+    if result.stderr and re.search(rb"\bHTTP 404\b", result.stderr):
+        return True
+    return False
+
+
+def _sleep_interruptible(seconds: float, abort: Callable[[], bool]) -> bool:
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        if abort():
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return True
+        time.sleep(min(0.05, remaining))
+
+
+def lookup_session(
+    session_id: str,
+    env: dict[str, str],
+    timeout: float,
+    abort: Callable[[], bool],
+) -> tuple[str, SessionInfo | None]:
+    """Return 'valid', 'missing', 'invalid', 'error', or 'aborted' without exposing data."""
+    if not is_session_id(session_id):
+        return "invalid", None
+    argv = ["opencode", "api", "session.get", "--param", f"sessionID={session_id}"]
+    result = run_bounded(
+        argv,
+        env,
+        timeout,
+        MAX_VALIDATION_STDOUT,
+        MAX_VALIDATION_STDERR,
+        abort=abort,
+    )
+    if result.status == "aborted":
+        return "aborted", None
+    if result.status == "exited":
+        if result.returncode == 0:
+            info = _parse_session_response(result.stdout, session_id)
+            return ("valid", info) if info is not None else ("invalid", None)
+        if _looks_not_found(result):
+            return "missing", None
+        return "error", None
+    if result.status in ("spawn_error", "output_limit"):
+        return "invalid", None
+    return "error", None
+
+
+def _validate_session(
+    session_id: str,
+    env: dict[str, str],
+    abort: Callable[[], bool],
+    grace_seconds: float,
+    attempt_timeout: float,
+    retry_delay: float,
+    retry_missing: bool,
+) -> tuple[str, SessionInfo | None]:
+    if not is_session_id(session_id):
+        return "invalid", None
+    deadline = time.monotonic() + max(0.0, grace_seconds)
+    first = True
+    while True:
+        if abort():
+            return "aborted", None
+        remaining = deadline - time.monotonic()
+        if not first and remaining <= 0:
+            return "invalid", None
+        budget = attempt_timeout if remaining <= 0 else min(attempt_timeout, remaining)
+        status, info = lookup_session(session_id, env, max(0.0, budget), abort)
+        if status == "aborted":
+            return "aborted", None
+        if status == "valid":
+            return "valid", info
+        if status == "invalid":
+            return "invalid", None
+        if status == "missing" and not retry_missing:
+            return "invalid", None
+        first = False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "invalid", None
+        pause = min(retry_delay, remaining)
+        if not _sleep_interruptible(pause, abort):
+            return "aborted", None
+
+
+def validate_recovery_session(
+    session_id: str,
+    env: dict[str, str],
+    abort: Callable[[], bool],
+    grace_seconds: float | None = None,
+    attempt_timeout: float | None = None,
+    retry_delay: float | None = None,
+) -> tuple[str, SessionInfo | None]:
+    """Retry transient lookup failures during startup grace; never create."""
+    return _validate_session(
+        session_id,
+        env,
+        abort,
+        RECOVERY_GRACE_SECONDS if grace_seconds is None else grace_seconds,
+        RECOVERY_ATTEMPT_TIMEOUT if attempt_timeout is None else attempt_timeout,
+        RECOVERY_RETRY_DELAY if retry_delay is None else retry_delay,
+        retry_missing=False,
+    )
+
+
+def validate_route_session(
+    session_id: str,
+    env: dict[str, str],
+    abort: Callable[[], bool],
+    grace_seconds: float | None = None,
+    attempt_timeout: float | None = None,
+    retry_delay: float | None = None,
+) -> tuple[str, SessionInfo | None]:
+    """Retry optimistic missing/error route lookups within a bounded grace."""
+    return _validate_session(
+        session_id,
+        env,
+        abort,
+        ROUTE_GRACE_SECONDS if grace_seconds is None else grace_seconds,
+        ROUTE_ATTEMPT_TIMEOUT if attempt_timeout is None else attempt_timeout,
+        ROUTE_RETRY_DELAY if retry_delay is None else retry_delay,
+        retry_missing=True,
+    )
+
+
+class OscReporter:
+    def __init__(self, token: str | None, launcher_path: str, cwd: str | None):
+        self.token = token or None
+        self.launcher_path = launcher_path
+        self.cwd = cwd
+        self.pid = os.getpid()
+
+    def _write(self, frame: bytes | None) -> None:
+        if frame is None:
+            return
+        view = memoryview(frame)
+        while view:
+            try:
+                written = os.write(1, view)
+            except InterruptedError:
+                continue
+            except OSError:
+                return
+            if written <= 0:
+                return
+            view = view[written:]
+
+    def set_session(self, session_id: str) -> None:
+        if not self.token:
+            return
+        self._write(
+            osc_set_frame(
+                self.token, self.launcher_path, self.cwd, session_id, self.pid, int(time.time())
+            )
+        )
+
+    def clear(self) -> None:
+        if not self.token:
+            return
+        self._write(osc_clear_frame(self.token, self.pid, int(time.time())))
+
+
+class LabelStore:
+    def __init__(self, env: dict[str, str], terminal_id: str | None):
+        self.env = env
+        self.terminal_id = (
+            terminal_id
+            if isinstance(terminal_id, str)
+            and terminal_id
+            and len(terminal_id) <= 256
+            and not terminal_id.startswith("-")
+            and _safe_herdr_text(terminal_id)
+            else None
+        )
+
+    def _apply(self, agent: str, session: str) -> None:
+        if self.terminal_id is None:
+            return
+        argv = [
+            "hc",
+            "label",
+            self.terminal_id,
+            f"{AGENT_LABEL}={agent}",
+            f"{SESSION_LABEL}={session}",
+        ]
+        run_bounded(argv, self.env, LABEL_TIMEOUT, MAX_LABEL_OUTPUT, MAX_LABEL_OUTPUT)
+
+    def set_session(self, session_id: str, agent: str = AGENT_NAME) -> None:
+        if not is_session_id(session_id):
+            return
+        if not (
+            isinstance(agent, str)
+            and 0 < len(agent) <= MAX_AGENT_LENGTH
+            and _safe_herdr_text(agent)
+        ):
+            agent = AGENT_NAME
+        self._apply(agent, session_id)
+
+    def clear(self) -> None:
+        self._apply("", "")
+
+
+def create_private_socket() -> tuple[socket.socket, str, str]:
+    bases: list[str] = []
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        bases.append(xdg)
+    bases.append(tempfile.gettempdir())
+    bases.append("/tmp")
+    seen: set[str] = set()
+    for base in bases:
+        if base in seen or not os.path.isabs(base) or not os.path.isdir(base):
+            continue
+        seen.add(base)
+        directory = None
+        path = None
+        try:
+            directory = tempfile.mkdtemp(prefix="herdr-opencode-", dir=base)
+            path = os.path.join(directory, "sock")
+            try:
+                encoded = path.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("socket path is not UTF-8")
+            if len(encoded) > MAX_SOCKET_PATH_BYTES or any(
+                b < 0x20 or b == 0x7F for b in encoded
+            ):
+                raise OSError("socket path too long or unsafe")
+            os.chmod(directory, 0o700)
+            old_umask = os.umask(0o077)
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                server.set_inheritable(False)
+                server.bind(path)
+                os.chmod(path, 0o600)
+                server.listen(8)
+                server.setblocking(False)
+            except OSError:
+                server.close()
+                raise
+            finally:
+                os.umask(old_umask)
+            return server, path, directory
+        except (OSError, ValueError):
+            if path:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            if directory:
+                try:
+                    os.rmdir(directory)
+                except OSError:
+                    pass
+            continue
+    raise OSError("cannot create private Unix socket")
+
+
+class Launcher:
+    def __init__(self, token: str | None, env: dict[str, str], terminal_id: str | None):
+        self.token = token
+        self.env = env
+        self.launcher_path = os.path.realpath(os.path.abspath(__file__))
+        try:
+            cwd: str | None = os.getcwd()
+        except OSError:
+            cwd = None
+        if cwd is not None and not os.path.isabs(cwd):
+            cwd = None
+        self.cwd = cwd
+        self.osc = OscReporter(token, self.launcher_path, cwd)
+        self.labels = LabelStore(env, terminal_id)
+        self.selector = selectors.DefaultSelector()
+        self.listener: socket.socket | None = None
+        self.socket_path: str | None = None
+        self.socket_directory: str | None = None
+        self.active: ActiveConnection | None = None
+        self.connection_generation = 0
+        self.child: subprocess.Popen[bytes] | None = None
+        self.confirmed_session: str | None = None
+        self.host_signal: int | None = None
+        self.forwarded_signal: int | None = None
+        self.host_signal_time: float | None = None
+        self.host_signal_escalated = False
+        self.old_handlers: dict[int, object] = {}
+        self.route_condition = threading.Condition()
+        self.route_job: RouteJob | None = None
+        self.route_running: RouteJob | None = None
+        self.route_worker: threading.Thread | None = None
+        self.route_results: queue.SimpleQueue = queue.SimpleQueue()
+        self.route_pending: RouteJob | None = None
+        self.route_stopping = False
+
+    def _on_signal(self, signum: int, _frame: object) -> None:
+        if signum in (signal.SIGTERM, signal.SIGHUP):
+            self.host_signal = signum
+
+    def _install_signals(self) -> None:
+        # Catch all four so the interactive child keeps default dispositions
+        # on exec.  SIGINT/SIGQUIT belong to the TUI in the shared foreground
+        # group; SIGTERM/SIGHUP mark host termination or terminal loss.
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT):
+            try:
+                self.old_handlers[signum] = signal.getsignal(signum)
+                signal.signal(signum, self._on_signal)
+            except (OSError, ValueError):
+                pass
+
+    def _restore_signals(self) -> None:
+        for signum, handler in self.old_handlers.items():
+            try:
+                signal.signal(signum, handler)
+            except (OSError, ValueError):
+                pass
+        self.old_handlers.clear()
+
+    def _forward_host_signal(self) -> None:
+        sig = self.host_signal
+        if sig is None or sig == self.forwarded_signal:
+            return
+        self.forwarded_signal = sig
+        self.host_signal_time = time.monotonic()
+        self.host_signal_escalated = False
+        if self.child is None or self.child.poll() is not None:
+            return
+        try:
+            os.kill(self.child.pid, sig)
+        except OSError:
+            pass
+
+    def _close_active(self) -> None:
+        client = self.active
+        self.active = None
+        if client is None:
+            return
+        try:
+            self.selector.unregister(client.sock)
+        except Exception:
+            pass
+        try:
+            client.sock.close()
+        except OSError:
+            pass
+
+    def _close_socket(self) -> None:
+        self._close_active()
+        if self.listener is not None:
+            try:
+                self.selector.unregister(self.listener)
+            except Exception:
+                pass
+            try:
+                self.listener.close()
+            except OSError:
+                pass
+            self.listener = None
+        if self.socket_path is not None:
+            try:
+                os.unlink(self.socket_path)
+            except OSError:
+                pass
+            self.socket_path = None
+        if self.socket_directory is not None:
+            try:
+                os.rmdir(self.socket_directory)
+            except OSError:
+                pass
+            self.socket_directory = None
+        try:
+            self.selector.close()
+        except Exception:
+            pass
+
+    def _stop_child(self) -> None:
+        child = self.child
+        if child is None or child.poll() is not None:
+            return
+        try:
+            child.terminate()
+        except OSError:
+            pass
+        try:
+            child.wait(timeout=1.0)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                child.kill()
+            except OSError:
+                pass
+            try:
+                child.wait(timeout=1.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    def _peer_credentials(self, sock: socket.socket) -> tuple[int, int] | None:
+        if not hasattr(socket, "SO_PEERCRED"):
+            return None
+        try:
+            size = struct.calcsize("iII")
+            raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, size)
+            if len(raw) != size:
+                return None
+            pid, uid, _gid = struct.unpack("iII", raw)
+        except (OSError, struct.error):
+            return None
+        if pid <= 0:
+            return None
+        return pid, uid
+
+    def _peer_authorized(self, pid: int, uid: int) -> bool:
+        child = self.child
+        if child is None or child.poll() is not None:
+            return False
+        if pid != child.pid or uid != os.geteuid():
+            return False
+        try:
+            child_pgid = os.getpgid(child.pid)
+        except OSError:
+            return False
+        for fd in (0, 1, 2):
+            try:
+                if not os.isatty(fd):
+                    continue
+            except OSError:
+                continue
+            try:
+                foreground = os.tcgetpgrp(fd)
+            except OSError:
+                return False
+            if foreground != child_pgid:
+                return False
+        return True
+
+    def _accept_ready(self) -> None:
+        assert self.listener is not None
+        while True:
+            try:
+                conn, _address = self.listener.accept()
+            except BlockingIOError:
+                return
+            except OSError:
+                return
+            try:
+                conn.set_inheritable(False)
+                credentials = self._peer_credentials(conn)
+                if credentials is None or not self._peer_authorized(*credentials):
+                    conn.close()
+                    continue
+                conn.setblocking(False)
+            except OSError:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+            self._close_active()
+            self.connection_generation += 1
+            client = ActiveConnection(
+                conn, credentials[0], credentials[1], self.connection_generation
+            )
+            self.active = client
+            self.selector.register(conn, selectors.EVENT_READ)
+
+    def _clear_route_state(self) -> None:
+        self.osc.clear()
+        self.labels.clear()
+        self.confirmed_session = None
+
+    def _cancel_route_validation(self) -> None:
+        with self.route_condition:
+            if self.route_job is not None:
+                self.route_job.cancel.set()
+                self.route_job = None
+            if self.route_running is not None:
+                self.route_running.cancel.set()
+            self.route_condition.notify_all()
+        self.route_pending = None
+
+    def _stop_route_worker(self) -> None:
+        with self.route_condition:
+            if self.route_job is not None:
+                self.route_job.cancel.set()
+                self.route_job = None
+            if self.route_running is not None:
+                self.route_running.cancel.set()
+            self.route_stopping = True
+            self.route_pending = None
+            self.route_condition.notify_all()
+            worker = self.route_worker
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=2.5)
+        while True:
+            try:
+                self.route_results.get_nowait()
+            except queue.Empty:
+                break
+
+    def _route_worker_loop(self) -> None:
+        while True:
+            with self.route_condition:
+                while self.route_job is None and not self.route_stopping:
+                    self.route_condition.wait()
+                if self.route_stopping:
+                    return
+                job = self.route_job
+                self.route_job = None
+                self.route_running = job
+            status, info = validate_route_session(
+                job.session_id, self.env, job.cancel.is_set
+            )
+            with self.route_condition:
+                if self.route_running is job:
+                    self.route_running = None
+                stopping = self.route_stopping
+                self.route_condition.notify_all()
+            if not job.cancel.is_set() and not stopping:
+                self.route_results.put((job, status, info))
+
+    def _start_route_validation(self, session_id: str) -> None:
+        job = RouteJob(session_id)
+        with self.route_condition:
+            if self.route_stopping:
+                return
+            if self.route_job is not None:
+                self.route_job.cancel.set()
+            if self.route_running is not None:
+                self.route_running.cancel.set()
+            self.route_job = job
+            if self.route_worker is None or not self.route_worker.is_alive():
+                worker = threading.Thread(
+                    target=self._route_worker_loop,
+                    name="herdr-opencode-route",
+                    daemon=True,
+                )
+                self.route_worker = worker
+                worker.start()
+            self.route_condition.notify_all()
+        self.route_pending = job
+
+    def _drain_route_validation(self) -> None:
+        while True:
+            try:
+                job, status, info = self.route_results.get_nowait()
+            except queue.Empty:
+                return
+            if job is not self.route_pending:
+                continue
+            self.route_pending = None
+            if job.cancel.is_set() or status == "aborted":
+                continue
+            if (
+                self.host_signal is not None
+                or self.child is None
+                or self.child.poll() is not None
+            ):
+                continue
+            if status == "valid" and info is not None and info.id == job.session_id:
+                self.osc.set_session(info.id)
+                self.labels.set_session(info.id, info.agent)
+                self.confirmed_session = info.id
+            elif self.confirmed_session is not None:
+                self._clear_route_state()
+
+    def _apply_event(self, event: tuple[str, str | None]) -> None:
+        kind, session_id = event
+        if kind == "home":
+            self._cancel_route_validation()
+            self._clear_route_state()
+            return
+        if session_id is None:
+            return
+        if self.child is None or self.child.poll() is not None:
+            return
+        if self.host_signal is not None:
+            return
+        self._cancel_route_validation()
+        if self.confirmed_session is not None and self.confirmed_session != session_id:
+            self._clear_route_state()
+        if self.host_signal is not None or self.child.poll() is not None:
+            return
+        self._start_route_validation(session_id)
+
+    def _handle_line(self, client: ActiveConnection, line: bytes) -> bool:
+        if self.active is not client:
+            return False
+        if not self._peer_authorized(client.pid, client.uid):
+            self._close_active()
+            return False
+        event = parse_event_line(line)
+        if event is None:
+            self._close_active()
+            return False
+        if self.host_signal is not None:
+            return False
+        self._apply_event(event)
+        return True
+
+    def _client_ready(self, client: ActiveConnection) -> None:
+        if self.active is not client:
+            return
+        try:
+            data = client.sock.recv(MAX_READ_CHUNK)
+        except BlockingIOError:
+            return
+        except OSError:
+            self._close_active()
+            return
+        if not data:
+            self._close_active()
+            return
+        client.buffer.extend(data)
+        while True:
+            newline = client.buffer.find(b"\n")
+            if newline < 0:
+                break
+            line = bytes(client.buffer[:newline])
+            del client.buffer[: newline + 1]
+            if not self._handle_line(client, line):
+                return
+        if len(client.buffer) > MAX_EVENT_LINE:
+            self._close_active()
+
+    def _event_loop(self) -> tuple[int, bool, int | None]:
+        assert self.child is not None and self.listener is not None
+        self.selector.register(self.listener, selectors.EVENT_READ)
+        while True:
+            returncode = self.child.poll()
+            if returncode is not None:
+                if self.host_signal is not None:
+                    return 128 + self.host_signal, True, None
+                if returncode >= 0:
+                    return returncode, False, None
+                child_signal = -returncode
+                preserve = child_signal in (signal.SIGHUP, signal.SIGTERM)
+                return 128 + child_signal, preserve, child_signal
+            if self.host_signal is not None:
+                self._cancel_route_validation()
+                self._forward_host_signal()
+                if (
+                    not self.host_signal_escalated
+                    and self.host_signal_time is not None
+                    and time.monotonic() - self.host_signal_time >= HOST_SIGNAL_GRACE
+                ):
+                    self.host_signal_escalated = True
+                    try:
+                        self.child.kill()
+                    except OSError:
+                        pass
+                time.sleep(0.02)
+                continue
+            self._drain_route_validation()
+            if self.host_signal is not None:
+                continue
+            events = self.selector.select(SELECT_TIMEOUT)
+            if self.host_signal is not None:
+                continue
+            if self.child.poll() is not None:
+                continue
+            # Accept new streams before reading old ones so a reconnect can
+            # retire a stale stream in the same selector cycle.
+            for key, _mask in sorted(
+                events, key=lambda item: item[0].fileobj is not self.listener
+            ):
+                if self.host_signal is not None:
+                    break
+                if key.fileobj is self.listener:
+                    self._accept_ready()
+                else:
+                    client = self.active
+                    if client is not None and key.fileobj is client.sock:
+                        self._client_ready(client)
+
+    def _run_session(self, resume_session: str | None) -> tuple[int, int | None]:
+        session: SessionInfo | None = None
+        if resume_session is not None:
+            status, info = validate_recovery_session(
+                resume_session,
+                self.env,
+                abort=lambda: self.host_signal is not None,
+            )
+            if self.host_signal is not None:
+                return 128 + self.host_signal, self.host_signal
+            if status == "valid" and info is not None:
+                session = info
+        if self.host_signal is not None:
+            return 128 + self.host_signal, self.host_signal
+        try:
+            listener, socket_path, socket_directory = create_private_socket()
+        except OSError:
+            if self.host_signal is not None:
+                return 128 + self.host_signal, self.host_signal
+            self.osc.clear()
+            self.labels.clear()
+            print("herdr-opencode: cannot create private socket", file=sys.stderr)
+            return 1, None
+        self.listener = listener
+        self.socket_path = socket_path
+        self.socket_directory = socket_directory
+        if self.host_signal is not None:
+            return 128 + self.host_signal, self.host_signal
+        child_argv = ["opencode"]
+        if session is not None:
+            child_argv.extend(["--session", session.id])
+        child_env = dict(self.env)
+        child_env[SOCKET_ENV] = socket_path
+        try:
+            child = subprocess.Popen(child_argv, env=child_env, close_fds=True)
+        except (OSError, ValueError):
+            if self.host_signal is not None:
+                return 128 + self.host_signal, self.host_signal
+            self.osc.clear()
+            self.labels.clear()
+            print("herdr-opencode: cannot start opencode", file=sys.stderr)
+            return 127, None
+        self.child = child
+        if session is not None:
+            self.osc.set_session(session.id)
+            self.labels.set_session(session.id, session.agent)
+            self.confirmed_session = session.id
+        else:
+            self._clear_route_state()
+        if self.host_signal is not None:
+            self._forward_host_signal()
+        code, preserve, raise_signal = self._event_loop()
+        self._stop_route_worker()
+        if self.host_signal is not None:
+            return 128 + self.host_signal, self.host_signal
+        if not preserve:
+            self._clear_route_state()
+        if raise_signal is not None:
+            return code, raise_signal
+        return code, None
+
+    def run(self, resume_session: str | None) -> int:
+        self._install_signals()
+        raise_signal: int | None = None
+        code = 1
+        try:
+            code, raise_signal = self._run_session(resume_session)
+        finally:
+            self._stop_route_worker()
+            if self.child is not None and self.child.poll() is None:
+                self._stop_child()
+            self._close_socket()
+            self._restore_signals()
+        if raise_signal is not None:
+            if raise_signal not in (signal.SIGKILL, signal.SIGSTOP):
+                try:
+                    signal.signal(raise_signal, signal.SIG_DFL)
+                except (OSError, ValueError):
+                    pass
+            try:
+                os.kill(os.getpid(), raise_signal)
+            except OSError:
+                pass
+            os._exit(128 + raise_signal)
+        return code
+
+
+def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    raw_env = dict(os.environ)
+    token, env = sanitize_environment(raw_env)
+    terminal_id = None
+    for key, value in raw_env.items():
+        if key.lower() == "hc_terminal_id":
+            terminal_id = value
+            if key == "HC_TERMINAL_ID":
+                break
+    for key in list(os.environ):
+        if key.lower() in (TOKEN_ENV.lower(), SOCKET_ENV.lower()):
+            os.environ.pop(key, None)
+    try:
+        resume_session = parse_args(argv)
+    except UsageError:
+        print("herdr-opencode: invalid arguments", file=sys.stderr)
+        return 2
+    launcher = Launcher(token, env, terminal_id)
+    return launcher.run(resume_session)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

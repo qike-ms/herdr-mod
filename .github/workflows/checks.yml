@@ -19,3 +19,7 @@ jobs:
       - run: node system-status/tests/collector.test.mjs
       - run: bash -n system-status/install-collector.sh
       - run: bash system-status/tests/install-collector.test.sh
+      - run: node --test opencode-session/tests/reporter.test.mjs
+      - run: bash -n opencode-session/install.sh
+      - run: bash opencode-session/tests/install.test.sh
+      - run: python3 -B -m unittest discover -s opencode-session/tests -p 'test_*.py'

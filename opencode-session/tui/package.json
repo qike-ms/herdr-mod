@@ -1,0 +1,8 @@
+{
+  "name": "herdr-opencode-session-tui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode v2 TUI plugin that reports selected home/session routes to a private Herdr Unix socket.",
+  "license": "Apache-2.0"
+}

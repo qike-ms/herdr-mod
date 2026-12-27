@@ -4,3 +4,8 @@ jsconfig.json
 node_modules/
 *.error
 .DS_Store
+
+# Python bytecode/cache under the OpenCode session mod.
+opencode-session/**/__pycache__/
+opencode-session/**/*.py[cod]
+opencode-session/**/.pytest_cache/
